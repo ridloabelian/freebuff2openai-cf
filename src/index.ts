@@ -8,6 +8,7 @@ import {
   ensureActiveSession,
   fetchAccountEntitledModels,
   finalizeFreebuffRunChain,
+  isSessionEndingUpstreamError,
   sendUpstreamChatCompletions,
   startFreebuffRunChain,
   triggerAdAndStreakWarmup,
@@ -16,6 +17,7 @@ import {
 import {
   buildOpenAIModelsResponse,
   DEFAULT_FREEBUFF_MODEL_ID,
+  formatOpenAIModelObject,
   resolveFreebuffModel,
 } from "./freebuff/models";
 import {
@@ -119,14 +121,28 @@ function verifyClientApiKey(request: Request, env: Env): boolean {
 /**
  * Forward a chat completion request to Cloudflare AI Gateway fallback endpoint
  * (`env.AI_GATEWAY_FALLBACK_URL`) when all Freebuff accounts are unavailable or fail.
+ * Includes loop protection against proxying back into `custom-*` providers.
  */
 async function forwardToAiGatewayFallback(
+  request: Request,
   body: OpenAIChatCompletionRequest,
   env: Env,
   reason: string
 ): Promise<Response | null> {
+  if (request.headers.get("X-Freebuff-Proxy-Hop")) {
+    return null;
+  }
+
   const fallbackUrl = env.AI_GATEWAY_FALLBACK_URL?.trim();
   if (!fallbackUrl) {
+    return null;
+  }
+
+  const fallbackModelOverride = env.AI_GATEWAY_FALLBACK_MODEL?.trim();
+  if (
+    !fallbackModelOverride &&
+    body.model?.trim().toLowerCase().startsWith("custom-")
+  ) {
     return null;
   }
 
@@ -137,12 +153,13 @@ async function forwardToAiGatewayFallback(
 
   const fallbackPayload: OpenAIChatCompletionRequest = {
     ...body,
-    model: env.AI_GATEWAY_FALLBACK_MODEL?.trim() || body.model,
+    model: fallbackModelOverride || body.model,
   };
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: body.stream ? "text/event-stream" : "application/json",
+    "X-Freebuff-Proxy-Hop": "1",
   };
 
   const providerApiKey = env.AI_GATEWAY_FALLBACK_API_KEY?.trim();
@@ -218,6 +235,43 @@ async function handleModelsRequest(
 }
 
 /**
+ * Handle `GET /v1/models/:model`
+ */
+function handleSingleModelRequest(
+  request: Request,
+  env: Env,
+  rawModelSegment: string
+): Response {
+  if (!verifyClientApiKey(request, env)) {
+    return openAIErrorResponse(
+      "Invalid or missing API key. Provide Authorization: Bearer <API_KEY>.",
+      401,
+      "authentication_error",
+      "invalid_api_key"
+    );
+  }
+
+  let decodedModel = rawModelSegment;
+  try {
+    decodedModel = decodeURIComponent(rawModelSegment);
+  } catch {
+    // Keep raw segment if percent-encoding is malformed
+  }
+
+  try {
+    const modelDef = resolveFreebuffModel(decodedModel);
+    return jsonResponse(formatOpenAIModelObject(modelDef), 200);
+  } catch (err) {
+    return openAIErrorResponse(
+      err instanceof Error ? err.message : "Model not found",
+      404,
+      "invalid_request_error",
+      "model_not_found"
+    );
+  }
+}
+
+/**
  * Handle `POST /v1/chat/completions`
  */
 async function handleChatCompletionsRequest(
@@ -267,6 +321,7 @@ async function handleChatCompletionsRequest(
   const pool = await getPoolState(env);
   if (pool.accounts.length === 0) {
     const fallbackRes = await forwardToAiGatewayFallback(
+      request,
       body,
       env,
       "no_freebuff_accounts_connected"
@@ -301,123 +356,157 @@ async function handleChatCompletionsRequest(
     }
 
     excludedAccountIds.add(account.id);
+    let currentAccount = account;
+    let errorPersisted = false;
 
     try {
-      // 1. Ensure an active Freebuff session for `modelDef.session_model_id`
-      const session = await ensureActiveSession(
-        env,
-        account,
-        modelDef.session_model_id,
-        body.messages
-      );
+      for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
+        errorPersisted = false;
 
-      // 2. Non-blocking ad warm-up + one-time agent validation
-      ctx.waitUntil(
-        triggerAdAndStreakWarmup(env, account.authToken, {
-          messages: body.messages,
-        })
-      );
-      await validateAgentsIfNeeded(env, account);
+        // 1. Ensure an active Freebuff session for `modelDef.session_model_id`
+        const session = await ensureActiveSession(
+          env,
+          currentAccount,
+          modelDef.session_model_id,
+          body.messages
+        );
 
-      // 3. Start the Freebuff agent-run chain (root + context-pruner OR parent + child)
-      const run = await startFreebuffRunChain(env, account.authToken, modelDef);
-
-      // 4. Build upstream `/api/v1/chat/completions` payload
-      const upstreamPayload = buildUpstreamChatPayload({
-        body,
-        modelDef,
-        session,
-        payloadRunId: run.payloadRunId,
-      });
-
-      // 5. Call upstream `/api/v1/chat/completions` (directly or via AI_GATEWAY_CODEBUFF_URL)
-      const upstreamRes = await sendUpstreamChatCompletions(
-        env,
-        account.authToken,
-        upstreamPayload,
-        {
-          accountId: account.id,
-          agentId: modelDef.agent_id,
-          modelId: modelDef.id,
-        }
-      );
-
-      if (!upstreamRes.ok) {
-        const errText = await upstreamRes.text().catch(() => "");
+        // 2. Non-blocking ad warm-up + one-time agent validation
         ctx.waitUntil(
-          finalizeFreebuffRunChain(env, account.authToken, run, null)
+          triggerAdAndStreakWarmup(env, currentAccount.authToken, {
+            messages: body.messages,
+          })
+        );
+        await validateAgentsIfNeeded(env, currentAccount);
+
+        // 3. Start the Freebuff agent-run chain (root + context-pruner OR parent + child)
+        const run = await startFreebuffRunChain(
+          env,
+          currentAccount.authToken,
+          modelDef
         );
 
-        // If 409 session_model_mismatch, clear cached session on this account
-        if (upstreamRes.status === 409) {
-          await updateAccountState(env, account.id, {
-            session: null,
-            last_error: `HTTP 409: ${errText.slice(0, 200)}`,
-          });
-        } else {
-          await updateAccountState(env, account.id, {
-            last_error: `HTTP ${upstreamRes.status}: ${errText.slice(0, 200)}`,
-          });
-        }
+        // 4. Build upstream `/api/v1/chat/completions` payload
+        const upstreamPayload = buildUpstreamChatPayload({
+          body,
+          modelDef,
+          session,
+          payloadRunId: run.payloadRunId,
+        });
 
-        throw new CodebuffUpstreamError(
-          `Codebuff chat completion failed (HTTP ${upstreamRes.status}): ${errText.slice(0, 400)}`,
-          upstreamRes.status,
-          `codebuff_${upstreamRes.status}`
-        );
-      }
-
-      if (!upstreamRes.body) {
-        ctx.waitUntil(
-          finalizeFreebuffRunChain(env, account.authToken, run, null)
-        );
-        throw new CodebuffUpstreamError(
-          "Codebuff upstream returned an empty response body.",
-          502,
-          "empty_upstream_body"
-        );
-      }
-
-      // 6a. Streaming response -> Transform SSE chunks & finalize run in background via ctx.waitUntil
-      if (isStream) {
-        const authToken = account.authToken;
-        const sseStream = createOpenAISseTransformStream(
-          upstreamRes.body,
-          modelDef.id,
-          (messageId) => {
-            ctx.waitUntil(
-              finalizeFreebuffRunChain(env, authToken, run, messageId)
-            );
+        // 5. Call upstream `/api/v1/chat/completions` (directly or via AI_GATEWAY_CODEBUFF_URL)
+        const upstreamRes = await sendUpstreamChatCompletions(
+          env,
+          currentAccount.authToken,
+          upstreamPayload,
+          {
+            accountId: currentAccount.id,
+            agentId: modelDef.agent_id,
+            modelId: modelDef.id,
           }
         );
 
-        return new Response(sseStream, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
-            "X-Accel-Buffering": "no",
-            ...CORS_HEADERS,
-          },
-        });
+        if (!upstreamRes.ok) {
+          const errText = await upstreamRes.text().catch(() => "");
+          ctx.waitUntil(
+            finalizeFreebuffRunChain(env, currentAccount.authToken, run, null)
+          );
+
+          const isSessionEnding = isSessionEndingUpstreamError(
+            upstreamRes.status,
+            errText
+          );
+          if (isSessionEnding) {
+            await updateAccountState(env, currentAccount.id, {
+              session: null,
+              last_error: `HTTP ${upstreamRes.status}: ${errText.slice(0, 200)}`,
+            });
+            errorPersisted = true;
+            if (sessionAttempt === 0) {
+              currentAccount = { ...currentAccount, session: null };
+              continue;
+            }
+          }
+
+          throw new CodebuffUpstreamError(
+            `Codebuff chat completion failed (HTTP ${upstreamRes.status}): ${errText.slice(0, 400)}`,
+            upstreamRes.status,
+            `codebuff_${upstreamRes.status}`
+          );
+        }
+
+        if (!upstreamRes.body) {
+          ctx.waitUntil(
+            finalizeFreebuffRunChain(env, currentAccount.authToken, run, null)
+          );
+          throw new CodebuffUpstreamError(
+            "Codebuff upstream returned an empty response body.",
+            502,
+            "empty_upstream_body"
+          );
+        }
+
+        // 6a. Streaming response -> Transform SSE chunks & finalize run in background via ctx.waitUntil
+        if (isStream) {
+          const authToken = currentAccount.authToken;
+          const sseStream = createOpenAISseTransformStream(
+            upstreamRes.body,
+            modelDef.id,
+            (messageId) => {
+              ctx.waitUntil(
+                finalizeFreebuffRunChain(env, authToken, run, messageId)
+              );
+            }
+          );
+
+          return new Response(sseStream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+              "X-Accel-Buffering": "no",
+              ...CORS_HEADERS,
+            },
+          });
+        }
+
+        // 6b. Non-streaming response -> Accumulate SSE into OpenAI chat.completion JSON
+        let completionResult: {
+          response: Record<string, unknown>;
+          messageId: string | null;
+        };
+        try {
+          completionResult = await collectUnaryCompletionFromSse(
+            upstreamRes.body,
+            modelDef.id
+          );
+        } catch (err) {
+          ctx.waitUntil(
+            finalizeFreebuffRunChain(env, currentAccount.authToken, run, null)
+          );
+          throw err;
+        }
+
+        ctx.waitUntil(
+          finalizeFreebuffRunChain(
+            env,
+            currentAccount.authToken,
+            run,
+            completionResult.messageId
+          )
+        );
+
+        return jsonResponse(completionResult.response, 200);
       }
-
-      // 6b. Non-streaming response -> Accumulate SSE into OpenAI chat.completion JSON
-      const { response: completionJson, messageId } =
-        await collectUnaryCompletionFromSse(upstreamRes.body, modelDef.id);
-
-      ctx.waitUntil(
-        finalizeFreebuffRunChain(env, account.authToken, run, messageId)
-      );
-
-      return jsonResponse(completionJson, 200);
     } catch (err) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      await updateAccountState(env, account.id, {
-        last_error: errMsg.slice(0, 250),
-      }).catch(() => {});
+      if (!errorPersisted) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await updateAccountState(env, currentAccount.id, {
+          last_error: errMsg.slice(0, 250),
+        }).catch(() => {});
+      }
       // Try next account in pool if available
     }
   }
@@ -429,6 +518,7 @@ async function handleChatCompletionsRequest(
 
   // Optional automatic fallback to Cloudflare AI Gateway when all Freebuff accounts fail
   const fallbackRes = await forwardToAiGatewayFallback(
+    request,
     body,
     env,
     finalMessage
@@ -490,7 +580,7 @@ export default {
       return jsonResponse({
         service: "freebuff2openai-cf",
         status: "ok",
-        version: "1.1.0",
+        version: "1.2.0",
         accounts_connected: count,
         default_model: env.DEFAULT_MODEL || DEFAULT_FREEBUFF_MODEL_ID,
         ai_gateway: {
@@ -522,6 +612,20 @@ export default {
       request.method === "GET"
     ) {
       return handleModelsRequest(request, env);
+    }
+
+    // 4b. Route `/v1/models/:model` (or `/models/:model`, `/compat/models/:model`) -> Single Model
+    if (
+      (normalizedPath.startsWith("/v1/models/") ||
+        path.startsWith("/models/")) &&
+      request.method === "GET"
+    ) {
+      const modelSegment = normalizedPath.startsWith("/v1/models/")
+        ? normalizedPath.slice("/v1/models/".length)
+        : path.slice("/models/".length);
+      if (modelSegment) {
+        return handleSingleModelRequest(request, env, modelSegment);
+      }
     }
 
     // 5. Route `/v1/chat/completions` (or `/chat/completions`, `/compat/chat/completions`, `/v1/v1/chat/completions`) -> Chat Handler

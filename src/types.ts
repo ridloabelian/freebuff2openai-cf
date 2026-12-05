@@ -14,10 +14,28 @@ export interface Env {
   CF_AIG_TOKEN?: string;
 }
 
+export type FreebuffSessionStatus =
+  | "none"
+  | "queued"
+  | "active"
+  | "ended"
+  | "country_blocked"
+  | "model_locked"
+  | "model_unavailable"
+  | "banned"
+  | "ip_capped"
+  | "rate_limited"
+  | "spend_limited"
+  | "purchase_claim_released"
+  | "purchase_in_use"
+  | "purchase_capacity"
+  | "premium_slot_taken"
+  | "superseded";
+
 export interface FreebuffSessionState {
   instanceId: string;
   model: string;
-  status: string;
+  status: FreebuffSessionStatus | (string & {});
   expiresAt?: string;
   remainingMs?: number;
   updatedAt: number;
@@ -68,6 +86,7 @@ export interface FreebuffModelDef {
   upstream_model_id: string;
   session_model_id: string;
   parent_agent_id: string | null;
+  aliases?: readonly string[];
   description?: string;
 }
 

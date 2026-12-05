@@ -1,5 +1,6 @@
 import {
   pollCliLoginStatus,
+  resolveAllowedAuthHost,
   startCliLogin,
   verifyTokenAndGetProfile,
 } from "../freebuff/auth";
@@ -49,9 +50,37 @@ function getCookie(request: Request, name: string): string | null {
 }
 
 /**
+ * Derive a stateless HMAC-SHA256 session token from `ADMIN_PASSWORD` so raw
+ * passwords are never stored in browser cookies.
+ */
+async function computeAdminSessionToken(
+  adminPassword: string
+): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(adminPassword),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    enc.encode("fb_admin_session_v1")
+  );
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
  * Check if the incoming request is authorized to access `/setup`.
  */
-function isAuthorizedAdmin(request: Request, env: Env): boolean {
+async function isAuthorizedAdmin(
+  request: Request,
+  env: Env
+): Promise<boolean> {
   const adminPassword = env.ADMIN_PASSWORD?.trim();
   if (!adminPassword) {
     return true;
@@ -91,8 +120,11 @@ function isAuthorizedAdmin(request: Request, env: Env): boolean {
   }
 
   const cookieToken = getCookie(request, ADMIN_COOKIE_NAME);
-  if (cookieToken && timingSafeEqual(cookieToken, adminPassword)) {
-    return true;
+  if (cookieToken) {
+    const expectedCookieToken = await computeAdminSessionToken(adminPassword);
+    if (timingSafeEqual(cookieToken, expectedCookieToken)) {
+      return true;
+    }
   }
 
   return false;
@@ -332,12 +364,10 @@ function renderSetupDashboard(
           })
           .join("\n");
 
-  const modelsPillsHtml = FREEBUFF_MODELS.slice(0, 13)
-    .map(
-      (m) =>
-        `<span class="model-chip" title="${escapeHtml(m.description || m.agent_id)}">${escapeHtml(m.id)}</span>`
-    )
-    .join("");
+  const modelsPillsHtml = FREEBUFF_MODELS.map(
+    (m) =>
+      `<span class="model-chip" title="${escapeHtml(m.description || m.agent_id)}">${escapeHtml(m.id)}</span>`
+  ).join("");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -745,9 +775,18 @@ function renderSetupDashboard(
           <span>Serverless Freebuff / Codebuff OpenAI-Compatible Proxy on Cloudflare Workers + KV</span>
         </div>
       </div>
-      <div class="status-pill ${isConnected ? "status-connected" : "status-disconnected"}">
-        <span class="dot"></span>
-        <span>${isConnected ? `${accounts.length} Account(s) in Pool` : "No Accounts Connected"}</span>
+      <div style="display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+        <div class="status-pill ${isConnected ? "status-connected" : "status-disconnected"}">
+          <span class="dot"></span>
+          <span>${isConnected ? `${accounts.length} Account(s) in Pool` : "No Accounts Connected"}</span>
+        </div>
+        ${
+          adminPasswordConfigured
+            ? `<form method="POST" action="/setup/logout" style="display:inline;">
+                <button type="submit" class="btn btn-outline btn-sm">Sign Out</button>
+              </form>`
+            : ""
+        }
       </div>
     </header>
 
@@ -959,7 +998,7 @@ function renderSetupDashboard(
       pollBox.style.display = "block";
       spinner.style.display = "inline-block";
       statusText.textContent = "Requesting CLI login code from Freebuff...";
-      linkWrap.innerHTML = "";
+      linkWrap.textContent = "";
 
       try {
         const res = await fetch("/setup/auth/start", {
@@ -972,12 +1011,34 @@ function renderSetupDashboard(
           throw new Error(data.error || "Failed to start Freebuff CLI login");
         }
 
+        let parsedLoginUrl;
+        try {
+          parsedLoginUrl = new URL(data.loginUrl);
+        } catch {
+          throw new Error("Invalid login URL returned by server");
+        }
+        if (
+          parsedLoginUrl.protocol !== "https:" &&
+          parsedLoginUrl.protocol !== "http:"
+        ) {
+          throw new Error("Disallowed login URL protocol returned by server");
+        }
+        const safeLoginUrl = parsedLoginUrl.toString();
+
         // Open loginUrl in a new tab
-        window.open(data.loginUrl, "_blank", "noopener,noreferrer");
+        window.open(safeLoginUrl, "_blank", "noopener,noreferrer");
 
         btn.textContent = "Waiting for Browser Login...";
         statusText.textContent = "Complete sign-in in the opened tab. Polling status every 2s...";
-        linkWrap.innerHTML = 'If the tab did not open automatically, <a href="' + data.loginUrl + '" target="_blank" rel="noopener noreferrer" style="color:#6ee7b7;text-decoration:underline;">click here to open Freebuff Login ↗</a>';
+        linkWrap.textContent = "If the tab did not open automatically, ";
+        const fallbackAnchor = document.createElement("a");
+        fallbackAnchor.href = safeLoginUrl;
+        fallbackAnchor.target = "_blank";
+        fallbackAnchor.rel = "noopener noreferrer";
+        fallbackAnchor.style.color = "#6ee7b7";
+        fallbackAnchor.style.textDecoration = "underline";
+        fallbackAnchor.textContent = "click here to open Freebuff Login ↗";
+        linkWrap.appendChild(fallbackAnchor);
 
         const pollParams = new URLSearchParams({
           fingerprintId: data.fingerprintId,
@@ -1073,6 +1134,33 @@ export async function handleSetupRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/setup";
+  const secureCookieAttr = url.protocol === "https:" ? "; Secure" : "";
+
+  // 0. CSRF Origin guard for all mutating `/setup/*` POST routes
+  if (request.method === "POST") {
+    const origin = request.headers.get("Origin");
+    if (origin !== null && origin !== url.origin) {
+      const acceptsJson = request.headers
+        .get("Accept")
+        ?.includes("application/json");
+      if (acceptsJson) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            error: "Forbidden: Cross-origin POST request rejected.",
+          }),
+          {
+            status: 403,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          }
+        );
+      }
+      return new Response("Forbidden: Cross-origin POST request rejected.", {
+        status: 403,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+  }
 
   // 1. Handle `POST /setup/login`
   if (path === "/setup/login" && request.method === "POST") {
@@ -1081,13 +1169,16 @@ export async function handleSetupRequest(
     const expected = env.ADMIN_PASSWORD?.trim() ?? "";
 
     if (!expected || timingSafeEqual(password, expected)) {
+      const sessionToken = expected
+        ? await computeAdminSessionToken(expected)
+        : "open";
       return new Response(null, {
         status: 303,
         headers: {
           Location: "/setup",
           "Set-Cookie": `${ADMIN_COOKIE_NAME}=${encodeURIComponent(
-            password
-          )}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`,
+            sessionToken
+          )}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secureCookieAttr}`,
         },
       });
     }
@@ -1098,8 +1189,19 @@ export async function handleSetupRequest(
     });
   }
 
+  // 1b. Handle `POST /setup/logout`
+  if (path === "/setup/logout" && request.method === "POST") {
+    return new Response(null, {
+      status: 303,
+      headers: {
+        Location: "/setup",
+        "Set-Cookie": `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureCookieAttr}`,
+      },
+    });
+  }
+
   // 2. Check Admin Authorization for all other `/setup*` routes
-  if (!isAuthorizedAdmin(request, env)) {
+  if (!(await isAuthorizedAdmin(request, env))) {
     const acceptsJson = request.headers
       .get("Accept")
       ?.includes("application/json");
@@ -1179,13 +1281,30 @@ export async function handleSetupRequest(
     const fingerprintId = url.searchParams.get("fingerprintId") || "";
     const fingerprintHash = url.searchParams.get("fingerprintHash") || "";
     const expiresAt = url.searchParams.get("expiresAt") || "";
-    const authHost = url.searchParams.get("authHost") || undefined;
+    const rawAuthHost = url.searchParams.get("authHost");
 
     if (!fingerprintId || !fingerprintHash || !expiresAt) {
       return new Response(
         JSON.stringify({
           status: "error",
           error: "Missing fingerprintId, fingerprintHash, or expiresAt",
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        }
+      );
+    }
+
+    let authHost: string;
+    try {
+      authHost = resolveAllowedAuthHost(env, rawAuthHost);
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          status: "error",
+          error:
+            err instanceof Error ? err.message : "Invalid authHost parameter",
         }),
         {
           status: 400,

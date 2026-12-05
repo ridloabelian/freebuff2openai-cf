@@ -4,8 +4,8 @@ export const CONTEXT_PRUNER_AGENT_ID = "context-pruner";
 export const DEFAULT_FREEBUFF_MODEL_ID = "deepseek/deepseek-v4-flash";
 
 /**
- * Full registry of Freebuff / Codebuff supported models and their agent mappings.
- * Includes all primary root models, Gemini child-agent models, and latest Freebuff additions.
+ * Full registry of active Freebuff / Codebuff supported models (Dec 2026) and
+ * their agent mappings, including backward-compatible aliases for retired IDs.
  */
 export const FREEBUFF_MODELS: readonly FreebuffModelDef[] = [
   // 1. Direct Root Models (parent_agent_id: null)
@@ -16,61 +16,55 @@ export const FREEBUFF_MODELS: readonly FreebuffModelDef[] = [
     upstream_model_id: "deepseek/deepseek-v4-flash",
     session_model_id: "deepseek/deepseek-v4-flash",
     parent_agent_id: null,
-    description: "DeepSeek V4 Flash — Fast default Freebuff coding model",
+    aliases: ["deepseek/deepseek-v4.1-flash"],
+    description: "DeepSeek V4.1 Flash — Default fast Freebuff coding model",
   },
   {
-    id: "deepseek/deepseek-v4-pro",
-    agent_id: "base2-free-deepseek",
+    id: "openai/gpt-6-luna",
+    agent_id: "base2-free-luna-6",
     owned_by: "freebuff",
-    upstream_model_id: "deepseek/deepseek-v4-pro",
-    session_model_id: "deepseek/deepseek-v4-pro",
+    upstream_model_id: "openai/gpt-6-luna",
+    session_model_id: "openai/gpt-6-luna",
     parent_agent_id: null,
-    description: "DeepSeek V4 Pro — Deep reasoning root model",
+    aliases: ["openai/gpt-5.6-luna"],
+    description: "OpenAI GPT-6 Luna — High-reasoning Freebuff root model",
   },
   {
-    id: "moonshotai/kimi-k2.6",
-    agent_id: "base2-free-kimi",
+    id: "openai/gpt-6.1-terra",
+    agent_id: "base2-free-gpt-6-1-terra",
     owned_by: "freebuff",
-    upstream_model_id: "moonshotai/kimi-k2.6",
-    session_model_id: "moonshotai/kimi-k2.6",
+    upstream_model_id: "openai/gpt-6.1-terra",
+    session_model_id: "openai/gpt-6.1-terra",
     parent_agent_id: null,
-    description: "Moonshot Kimi K2.6 — Long-context root model",
+    description: "OpenAI GPT-6.1 Terra — Full-access Freebuff root model",
   },
   {
-    id: "minimax/minimax-m2.7",
-    agent_id: "base2-free",
-    owned_by: "freebuff",
-    upstream_model_id: "minimax/minimax-m2.7",
-    session_model_id: "minimax/minimax-m2.7",
+    id: "upstage/solar-mini4",
+    agent_id: "base2-free-solar-mini4",
+    owned_by: "upstage",
+    upstream_model_id: "upstage/solar-mini4",
+    session_model_id: "upstage/solar-mini4",
     parent_agent_id: null,
-    description: "MiniMax M2.7 — Balanced coding root model",
+    description: "Upstage Solar Mini 4 — Fast unmetered Freebuff root model",
   },
   {
-    id: "minimax/minimax-m3",
-    agent_id: "base2-free-minimax-m3",
-    owned_by: "freebuff",
-    upstream_model_id: "minimax/minimax-m3",
-    session_model_id: "minimax/minimax-m3",
+    id: "upstage/solar-pro4",
+    agent_id: "base2-free-solar-pro4",
+    owned_by: "upstage",
+    upstream_model_id: "upstage/solar-pro4",
+    session_model_id: "upstage/solar-pro4",
     parent_agent_id: null,
-    description: "MiniMax M3 — Next-gen MiniMax root model",
+    description: "Upstage Solar Pro 4 — Unmetered Freebuff reasoning model",
   },
   {
-    id: "openai/gpt-5.6-luna",
-    agent_id: "base2-free-luna",
-    owned_by: "freebuff",
-    upstream_model_id: "openai/gpt-5.6-luna",
-    session_model_id: "openai/gpt-5.6-luna",
+    id: "meta/muse-spark-1.3-contributor",
+    agent_id: "base2-free-muse-spark-1-3",
+    owned_by: "meta",
+    upstream_model_id: "meta/muse-spark-1.3-contributor",
+    session_model_id: "meta/muse-spark-1.3-contributor",
     parent_agent_id: null,
-    description: "OpenAI GPT-5.6 Luna — High-reasoning Freebuff root model",
-  },
-  {
-    id: "z-ai/glm-5.2",
-    agent_id: "base2-free-glm",
-    owned_by: "freebuff",
-    upstream_model_id: "z-ai/glm-5.2",
-    session_model_id: "z-ai/glm-5.2",
-    parent_agent_id: null,
-    description: "Z.ai GLM 5.2 — Fast agentic coding model",
+    aliases: ["meta/muse-spark-1.2-contributor"],
+    description: "Meta Muse Spark 1.3 Contributor — Freebuff root model",
   },
   {
     id: "mimo/mimo-v2.5",
@@ -82,25 +76,36 @@ export const FREEBUFF_MODELS: readonly FreebuffModelDef[] = [
     description: "MiMo V2.5 — Always-available unlimited fallback model",
   },
   {
-    id: "mimo/mimo-v2.5-pro",
-    agent_id: "base2-free-mimo-pro",
-    owned_by: "freebuff",
-    upstream_model_id: "mimo/mimo-v2.5-pro",
-    session_model_id: "mimo/mimo-v2.5-pro",
-    parent_agent_id: null,
-    description: "MiMo V2.5 Pro — Enhanced MiMo root model",
-  },
-  {
-    id: "anthropic/claude-fable-5",
+    id: "anthropic/claude-fable-5.1",
     agent_id: "base2-free-fable",
     owned_by: "freebuff",
-    upstream_model_id: "anthropic/claude-fable-5",
-    session_model_id: "anthropic/claude-fable-5",
+    upstream_model_id: "anthropic/claude-fable-5.1",
+    session_model_id: "anthropic/claude-fable-5.1",
     parent_agent_id: null,
-    description: "Anthropic Claude Fable 5 — Freebuff root model",
+    aliases: ["anthropic/claude-fable-5"],
+    description: "Anthropic Claude Fable 5.1 — Freebuff trial root model",
   },
 
-  // 2. Gemini Child-Agent Free Models (require spawning parent run first)
+  // 2. Gemini Child-Agent Free Models (run under active DeepSeek V4 Flash root)
+  {
+    id: "google/gemini-3.5-flash-lite",
+    agent_id: "file-picker-max",
+    owned_by: "google",
+    upstream_model_id: "google/gemini-3.5-flash-lite",
+    session_model_id: "deepseek/deepseek-v4-flash",
+    parent_agent_id: "base2-free-deepseek-flash",
+    description: "Google Gemini 3.5 Flash Lite (via file-picker-max child agent)",
+  },
+  {
+    id: "google/gemini-3.1-flash-lite",
+    agent_id: "file-lister",
+    owned_by: "google",
+    upstream_model_id: "google/gemini-3.1-flash-lite",
+    session_model_id: "deepseek/deepseek-v4-flash",
+    parent_agent_id: "base2-free-deepseek-flash",
+    aliases: ["google/gemini-3.1-flash-lite-preview"],
+    description: "Google Gemini 3.1 Flash Lite (via file-lister child agent)",
+  },
   {
     id: "google/gemini-2.5-flash-lite",
     agent_id: "file-picker",
@@ -111,87 +116,14 @@ export const FREEBUFF_MODELS: readonly FreebuffModelDef[] = [
     description: "Google Gemini 2.5 Flash Lite (via file-picker child agent)",
   },
   {
-    id: "google/gemini-3.1-flash-lite-preview",
-    agent_id: "file-picker-max",
-    owned_by: "google",
-    upstream_model_id: "google/gemini-3.1-flash-lite-preview",
-    session_model_id: "deepseek/deepseek-v4-flash",
-    parent_agent_id: "base2-free-deepseek-flash",
-    description: "Google Gemini 3.1 Flash Lite Preview (via file-picker-max child agent)",
-  },
-  {
     id: "google/gemini-3.1-pro-preview",
     agent_id: "thinker-with-files-gemini",
     owned_by: "google",
     upstream_model_id: "google/gemini-3.1-pro-preview",
-    session_model_id: "moonshotai/kimi-k2.6",
-    parent_agent_id: "base2-free-kimi",
-    description: "Google Gemini 3.1 Pro Preview (via thinker-with-files-gemini child agent)",
-  },
-
-  // 3. Extended Upstream Freebuff Root Models
-  {
-    id: "openai/gpt-6-luna",
-    agent_id: "base2-free-luna-6",
-    owned_by: "freebuff",
-    upstream_model_id: "openai/gpt-6-luna",
-    session_model_id: "openai/gpt-6-luna",
-    parent_agent_id: null,
-    description: "OpenAI GPT-6 Luna — Freebuff root model",
-  },
-  {
-    id: "openai/gpt-6.1-sol",
-    agent_id: "base2-free-gpt-6-1-sol",
-    owned_by: "freebuff",
-    upstream_model_id: "openai/gpt-6.1-sol",
-    session_model_id: "openai/gpt-6.1-sol",
-    parent_agent_id: null,
-    description: "OpenAI GPT-6.1 Sol — Freebuff root model",
-  },
-  {
-    id: "google/gemini-4-argon",
-    agent_id: "base2-free-gemini-4-argon",
-    owned_by: "google",
-    upstream_model_id: "google/gemini-4-argon",
-    session_model_id: "google/gemini-4-argon",
-    parent_agent_id: null,
-    description: "Google Gemini 4 Argon — Freebuff root model",
-  },
-  {
-    id: "google/gemini-3.8-flash",
-    agent_id: "base2-free-gemini-3-8-flash",
-    owned_by: "google",
-    upstream_model_id: "google/gemini-3.8-flash",
-    session_model_id: "google/gemini-3.8-flash",
-    parent_agent_id: null,
-    description: "Google Gemini 3.8 Flash — Freebuff root model",
-  },
-  {
-    id: "z-ai/glm-5.3-flash",
-    agent_id: "base2-free-glm-5-3-flash",
-    owned_by: "freebuff",
-    upstream_model_id: "z-ai/glm-5.3-flash",
-    session_model_id: "z-ai/glm-5.3-flash",
-    parent_agent_id: null,
-    description: "Z.ai GLM 5.3 Flash — Freebuff root model",
-  },
-  {
-    id: "anthropic/claude-fable-5.1",
-    agent_id: "base2-free-fable",
-    owned_by: "freebuff",
-    upstream_model_id: "anthropic/claude-fable-5.1",
-    session_model_id: "anthropic/claude-fable-5.1",
-    parent_agent_id: null,
-    description: "Anthropic Claude Fable 5.1 — Freebuff root model",
-  },
-  {
-    id: "mimo/mimo-v2.6-pro",
-    agent_id: "base2-free-mimo-2-6-pro",
-    owned_by: "freebuff",
-    upstream_model_id: "mimo/mimo-v2.6-pro",
-    session_model_id: "mimo/mimo-v2.6-pro",
-    parent_agent_id: null,
-    description: "MiMo V2.6 Pro — Freebuff root model",
+    session_model_id: "deepseek/deepseek-v4-flash",
+    parent_agent_id: "base2-free-deepseek-flash",
+    description:
+      "Google Gemini 3.1 Pro Preview (via thinker-with-files-gemini child agent)",
   },
 ];
 
@@ -199,9 +131,9 @@ export const DEFAULT_MODEL_DEF: FreebuffModelDef = FREEBUFF_MODELS[0];
 
 /**
  * Resolve a requested model string to its `FreebuffModelDef`.
- * Supports exact match (`provider/model`), short alias (`model`),
- * Cloudflare AI Gateway Custom Provider prefixes (`custom-<slug>/...` or `freebuff/...`),
- * or default fallback.
+ * Supports exact match (`provider/model`), configured legacy aliases,
+ * short alias (`model`), Cloudflare AI Gateway Custom Provider prefixes
+ * (`custom-<slug>/...` or `freebuff/...`), or default fallback.
  */
 export function resolveFreebuffModel(
   requested?: string | null,
@@ -222,12 +154,24 @@ export function resolveFreebuffModel(
     return exact;
   }
 
-  // 2. Case-insensitive or short suffix match (e.g., "deepseek-v4-flash" -> "deepseek/deepseek-v4-flash")
+  // 2. Exact / case-insensitive ID or alias match
   const lower = target.toLowerCase();
-  const suffixMatch = FREEBUFF_MODELS.find(
+  const aliasOrCaseMatch = FREEBUFF_MODELS.find(
     (m) =>
       m.id.toLowerCase() === lower ||
-      m.id.toLowerCase().endsWith(`/${lower}`)
+      Boolean(m.aliases?.some((alias) => alias.toLowerCase() === lower))
+  );
+  if (aliasOrCaseMatch) {
+    return aliasOrCaseMatch;
+  }
+
+  // 3. Short suffix match (e.g., "deepseek-v4-flash" or "deepseek-v4.1-flash")
+  const suffixMatch = FREEBUFF_MODELS.find(
+    (m) =>
+      m.id.toLowerCase().endsWith(`/${lower}`) ||
+      Boolean(
+        m.aliases?.some((alias) => alias.toLowerCase().endsWith(`/${lower}`))
+      )
   );
   if (suffixMatch) {
     return suffixMatch;
@@ -238,26 +182,26 @@ export function resolveFreebuffModel(
   );
 }
 
+export interface OpenAIModelObject {
+  id: string;
+  object: "model";
+  created: number;
+  owned_by: string;
+  agent_id: string;
+  session_model_id: string;
+  parent_agent_id: string | null;
+  aliases?: readonly string[];
+  upstream_entitled?: boolean;
+}
+
 /**
- * Build the OpenAI-compatible `/v1/models` response payload.
+ * Format a single `FreebuffModelDef` as an OpenAI model object.
  */
-export function buildOpenAIModelsResponse(
+export function formatOpenAIModelObject(
+  m: FreebuffModelDef,
   discoveredUpstreamIds?: Set<string> | null
-): {
-  object: "list";
-  data: Array<{
-    id: string;
-    object: "model";
-    created: number;
-    owned_by: string;
-    agent_id: string;
-    session_model_id: string;
-    parent_agent_id: string | null;
-  }>;
-} {
-  // Always return the full catalog (ordered with primary 13 models first)
-  // while annotating any live upstream availability if queried.
-  const models = FREEBUFF_MODELS.map((m) => ({
+): OpenAIModelObject {
+  return {
     id: m.id,
     object: "model" as const,
     created: 1735689600,
@@ -265,20 +209,34 @@ export function buildOpenAIModelsResponse(
     agent_id: m.agent_id,
     session_model_id: m.session_model_id,
     parent_agent_id: m.parent_agent_id,
+    ...(m.aliases && m.aliases.length > 0 ? { aliases: [...m.aliases] } : {}),
     ...(discoveredUpstreamIds
       ? {
           upstream_entitled:
             discoveredUpstreamIds.has(m.id) ||
-            m.id === "deepseek/deepseek-v4-flash" ||
+            Boolean(m.aliases?.some((a) => discoveredUpstreamIds.has(a))) ||
+            m.id === DEFAULT_FREEBUFF_MODEL_ID ||
             m.id === "mimo/mimo-v2.5" ||
             m.parent_agent_id !== null,
         }
       : {}),
-  }));
+  };
+}
 
+/**
+ * Build the OpenAI-compatible `/v1/models` response payload.
+ */
+export function buildOpenAIModelsResponse(
+  discoveredUpstreamIds?: Set<string> | null
+): {
+  object: "list";
+  data: OpenAIModelObject[];
+} {
   return {
     object: "list",
-    data: models,
+    data: FREEBUFF_MODELS.map((m) =>
+      formatOpenAIModelObject(m, discoveredUpstreamIds)
+    ),
   };
 }
 

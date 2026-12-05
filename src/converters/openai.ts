@@ -49,11 +49,47 @@ function randomChatId(): string {
   return `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`;
 }
 
+function injectBuffyPrefixIntoSystemMessage(
+  msg: OpenAIChatMessage
+): OpenAIChatMessage {
+  const updated: OpenAIChatMessage = {
+    ...msg,
+    role: "system",
+    cache_control: msg.cache_control || { type: "ephemeral" },
+  };
+
+  if (typeof updated.content === "string") {
+    if (!updated.content.trimStart().startsWith(BUFFY_SYSTEM_PROMPT_OPENING)) {
+      updated.content = updated.content
+        ? `${BUFFY_SYSTEM_PROMPT}\n\n${updated.content}`
+        : BUFFY_SYSTEM_PROMPT;
+    }
+  } else if (Array.isArray(updated.content)) {
+    const blocks = updated.content.map((b) => ({ ...b }));
+    const firstTextBlock = blocks.find(
+      (b) => b.type === "text" && typeof b.text === "string"
+    );
+    if (
+      !firstTextBlock ||
+      !String(firstTextBlock.text)
+        .trimStart()
+        .startsWith(BUFFY_SYSTEM_PROMPT_OPENING)
+    ) {
+      blocks.unshift({ type: "text", text: BUFFY_SYSTEM_PROMPT });
+    }
+    updated.content = blocks;
+  } else {
+    updated.content = BUFFY_SYSTEM_PROMPT;
+  }
+
+  return updated;
+}
+
 /**
  * Normalize OpenAI messages for Codebuff's `/api/v1/chat/completions` endpoint:
  * - Maps `developer` role to `system`.
- * - Ensures the first system message starts with `BUFFY_SYSTEM_PROMPT_OPENING`
- *   and carries `cache_control: { type: "ephemeral" }`.
+ * - Ensures ONLY the leading message at index 0 carries `BUFFY_SYSTEM_PROMPT_OPENING`
+ *   and `cache_control: { type: "ephemeral" }`.
  * - Adds `cache_control: { type: "ephemeral" }` to the last message content block
  *   (or message object) for prompt cache efficiency.
  */
@@ -71,51 +107,18 @@ export function normalizeOpenAIMessages(
   }
 
   const normalized: OpenAIChatMessage[] = [];
-  let hasSystem = false;
-
   for (const rawMsg of messages) {
     if (!rawMsg || typeof rawMsg !== "object") continue;
     const item: OpenAIChatMessage = { ...rawMsg };
-
     if (item.role === "developer") {
       item.role = "system";
     }
-
-    if (item.role === "system") {
-      hasSystem = true;
-      if (!item.cache_control) {
-        item.cache_control = { type: "ephemeral" };
-      }
-
-      if (typeof item.content === "string") {
-        if (!item.content.trimStart().startsWith(BUFFY_SYSTEM_PROMPT_OPENING)) {
-          item.content = item.content
-            ? `${BUFFY_SYSTEM_PROMPT}\n\n${item.content}`
-            : BUFFY_SYSTEM_PROMPT;
-        }
-      } else if (Array.isArray(item.content)) {
-        const blocks = item.content.map((b) => ({ ...b }));
-        const firstTextBlock = blocks.find(
-          (b) => b.type === "text" && typeof b.text === "string"
-        );
-        if (
-          !firstTextBlock ||
-          !String(firstTextBlock.text)
-            .trimStart()
-            .startsWith(BUFFY_SYSTEM_PROMPT_OPENING)
-        ) {
-          blocks.unshift({ type: "text", text: BUFFY_SYSTEM_PROMPT });
-        }
-        item.content = blocks;
-      } else {
-        item.content = BUFFY_SYSTEM_PROMPT;
-      }
-    }
-
     normalized.push(item);
   }
 
-  if (!hasSystem) {
+  if (normalized.length > 0 && normalized[0].role === "system") {
+    normalized[0] = injectBuffyPrefixIntoSystemMessage(normalized[0]);
+  } else {
     normalized.unshift({
       role: "system",
       content: BUFFY_SYSTEM_PROMPT,
@@ -197,7 +200,8 @@ export function buildUpstreamChatPayload(params: {
 
 /**
  * Sanitize an upstream SSE JSON chunk into a clean OpenAI `chat.completion.chunk` object.
- * Preserves `reasoning_content` and `tool_calls`.
+ * Preserves/normalizes `reasoning_content` (and `reasoning`) and `tool_calls`, and passes
+ * through upstream error chunks.
  */
 export function sanitizeStreamChunk(
   chunk: Record<string, unknown>,
@@ -242,13 +246,21 @@ export function sanitizeStreamChunk(
           >)
         : {};
 
-    const reasoningContent = rawDelta.reasoning_content;
+    const reasoningContent =
+      typeof rawDelta.reasoning_content === "string" &&
+      rawDelta.reasoning_content.length > 0
+        ? rawDelta.reasoning_content
+        : typeof rawDelta.reasoning === "string" &&
+            rawDelta.reasoning.length > 0
+          ? rawDelta.reasoning
+          : "";
     delete rawDelta.reasoning_content;
+    delete rawDelta.reasoning;
 
     if (rawDelta.content === null) {
       delete rawDelta.content;
     }
-    if (typeof reasoningContent === "string" && reasoningContent.length > 0) {
+    if (reasoningContent.length > 0) {
       rawDelta.reasoning_content = reasoningContent;
     }
 
@@ -269,6 +281,9 @@ export function sanitizeStreamChunk(
   clean.choices = cleanChoices;
 
   if (cleanChoices.length === 0 && clean.usage === undefined) {
+    if (chunk.error !== undefined && chunk.error !== null) {
+      return { error: chunk.error };
+    }
     return null;
   }
 
@@ -305,19 +320,21 @@ export function decodeSseLine(
 
 /**
  * Transform an upstream Codebuff SSE `ReadableStream` into a sanitized OpenAI SSE `ReadableStream`,
- * invoking `onFinalize(messageId)` when the stream completes or closes.
+ * invoking `onFinalize(messageId)` exactly once on completion, error, or early consumer cancellation.
  */
 export function createOpenAISseTransformStream(
   upstreamBody: ReadableStream<Uint8Array>,
   requestedModel: string,
   onFinalize: (messageId: string | null) => void
 ): ReadableStream<Uint8Array> {
+  const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
   let messageId: string | null = null;
   let doneSent = false;
   let finalized = false;
+  let cancelled = false;
 
   const triggerFinalize = () => {
     if (!finalized) {
@@ -328,17 +345,18 @@ export function createOpenAISseTransformStream(
 
   const processLine = (
     line: string,
-    controller: TransformStreamDefaultController<Uint8Array>
-  ) => {
+    controller: ReadableStreamDefaultController<Uint8Array>
+  ): boolean => {
     const decoded = decodeSseLine(line);
-    if (!decoded) return;
+    if (!decoded) return false;
 
     if (decoded === "[DONE]") {
       if (!doneSent) {
         doneSent = true;
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        return true;
       }
-      return;
+      return false;
     }
 
     if (typeof decoded.id === "string" && decoded.id) {
@@ -350,57 +368,67 @@ export function createOpenAISseTransformStream(
       controller.enqueue(
         encoder.encode(`data: ${JSON.stringify(sanitized)}\n\n`)
       );
+      return true;
     }
+    return false;
   };
 
-  const transform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        processLine(line, controller);
-      }
-    },
-    flush(controller) {
-      buffer += decoder.decode();
-      if (buffer.trim()) {
-        for (const line of buffer.split(/\r?\n/)) {
-          processLine(line, controller);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (cancelled) {
+            return;
+          }
+
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const line of buffer.split(/\r?\n/)) {
+                processLine(line, controller);
+              }
+            }
+            if (!doneSent) {
+              doneSent = true;
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            }
+            triggerFinalize();
+            controller.close();
+            return;
+          }
+
+          let enqueued = false;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (processLine(line, controller)) {
+              enqueued = true;
+            }
+          }
+          if (enqueued) {
+            return;
+          }
+        }
+      } catch (err) {
+        triggerFinalize();
+        await reader.cancel().catch(() => {});
+        if (!cancelled) {
+          try {
+            controller.error(err);
+          } catch {
+            // Stream already closed/errored
+          }
         }
       }
-      if (!doneSent) {
-        doneSent = true;
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-      }
+    },
+    async cancel(reason) {
+      cancelled = true;
       triggerFinalize();
+      await reader.cancel(reason).catch(() => {});
     },
   });
-
-  // Ensure finalization runs even if reader cancels early
-  const reader = upstreamBody.getReader();
-  const writer = transform.writable.getWriter();
-
-  (async () => {
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        await writer.write(value);
-      }
-      await writer.close();
-    } catch {
-      try {
-        await writer.abort();
-      } catch {
-        // Ignore
-      }
-    } finally {
-      triggerFinalize();
-    }
-  })();
-
-  return transform.readable;
 }
 
 /**
@@ -459,8 +487,16 @@ export class CompletionAccumulator {
       if (typeof delta.content === "string") {
         this.contentParts.push(delta.content);
       }
-      if (typeof delta.reasoning_content === "string") {
+      if (
+        typeof delta.reasoning_content === "string" &&
+        delta.reasoning_content.length > 0
+      ) {
         this.reasoningParts.push(delta.reasoning_content);
+      } else if (
+        typeof delta.reasoning === "string" &&
+        delta.reasoning.length > 0
+      ) {
+        this.reasoningParts.push(delta.reasoning);
       }
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
@@ -510,7 +546,7 @@ export class CompletionAccumulator {
 
     const message: Record<string, unknown> = {
       role: "assistant",
-      content,
+      content: this.toolCalls.size > 0 && content === "" ? null : content,
     };
 
     if (this.toolCalls.size > 0) {
@@ -555,6 +591,7 @@ export class CompletionAccumulator {
 
 /**
  * Consume an upstream SSE `ReadableStream` and return the accumulated unary OpenAI `chat.completion` JSON.
+ * Falls back to raw JSON parsing if upstream returned a non-SSE JSON response.
  */
 export async function collectUnaryCompletionFromSse(
   upstreamBody: ReadableStream<Uint8Array>,
@@ -568,10 +605,14 @@ export async function collectUnaryCompletionFromSse(
   const accumulator = new CompletionAccumulator(requestedModel);
   let buffer = "";
   let messageId: string | null = null;
+  let parsedAnySseEvent = false;
+  let rawFallbackBuffer = "";
 
   const handleLine = (line: string): boolean => {
     const decoded = decodeSseLine(line);
     if (!decoded) return false;
+    parsedAnySseEvent = true;
+    rawFallbackBuffer = "";
     if (decoded === "[DONE]") return true;
     if (typeof decoded.id === "string" && decoded.id) {
       messageId = decoded.id;
@@ -580,31 +621,84 @@ export async function collectUnaryCompletionFromSse(
     return false;
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      if (handleLine(line)) {
-        return {
-          response: accumulator.buildFinalResponse(),
-          messageId,
-        };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunkText = decoder.decode(value, { stream: true });
+      if (!parsedAnySseEvent && rawFallbackBuffer.length < 1_048_576) {
+        rawFallbackBuffer += chunkText;
+      }
+      buffer += chunkText;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (handleLine(line)) {
+          return {
+            response: accumulator.buildFinalResponse(),
+            messageId,
+          };
+        }
       }
     }
-  }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const line of buffer.split(/\r?\n/)) {
-      if (handleLine(line)) break;
+    const tail = decoder.decode();
+    if (!parsedAnySseEvent && rawFallbackBuffer.length < 1_048_576) {
+      rawFallbackBuffer += tail;
     }
-  }
+    buffer += tail;
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        if (handleLine(line)) break;
+      }
+    }
 
-  return {
-    response: accumulator.buildFinalResponse(),
-    messageId,
-  };
+    if (!parsedAnySseEvent) {
+      const trimmedRaw = rawFallbackBuffer.trim();
+      if (trimmedRaw.startsWith("{")) {
+        let parsedJson: Record<string, unknown> | null = null;
+        try {
+          const obj = JSON.parse(trimmedRaw);
+          if (obj && typeof obj === "object") {
+            parsedJson = obj as Record<string, unknown>;
+          }
+        } catch {
+          parsedJson = null;
+        }
+        if (parsedJson) {
+          if (parsedJson.error !== undefined && parsedJson.error !== null) {
+            const errObj = parsedJson.error;
+            const errMsg =
+              typeof errObj === "string"
+                ? errObj
+                : typeof (errObj as Record<string, unknown>).message ===
+                    "string"
+                  ? String((errObj as Record<string, unknown>).message)
+                  : JSON.stringify(errObj);
+            throw new Error(`Upstream returned error JSON: ${errMsg}`);
+          }
+          if (typeof parsedJson.id === "string" && parsedJson.id) {
+            messageId = parsedJson.id;
+          }
+          return {
+            response: {
+              id: accumulator.id,
+              object: "chat.completion",
+              created: accumulator.created,
+              model: requestedModel,
+              ...parsedJson,
+            },
+            messageId,
+          };
+        }
+      }
+    }
+
+    return {
+      response: accumulator.buildFinalResponse(),
+      messageId,
+    };
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }

@@ -1,6 +1,6 @@
 # freebuff2openai-cf
 
-Serverless **OpenAI-compatible API Proxy** (`/v1/chat/completions` & `/v1/models`) powered by **Freebuff / Codebuff** (`https://freebuff.com` & `https://www.codebuff.com`) running 100% on **Cloudflare Workers** + **Cloudflare KV**.
+Serverless **OpenAI-compatible API Proxy** (`/v1/chat/completions`, `/v1/models`, & `/v1/models/:model`) powered by **Freebuff / Codebuff** (`https://freebuff.com` & `https://www.codebuff.com`) running 100% on **Cloudflare Workers** + **Cloudflare KV**.
 
 Unlike Docker or VPS-based proxies, `freebuff2openai-cf` runs entirely at the Cloudflare Edge with **zero runtime npm dependencies** and includes an interactive **`/setup` Web Dashboard** featuring:
 1. **1-Click Browser OAuth Login Flow:** Uses Freebuff's CLI device/fingerprint auth endpoints (`/api/auth/cli/code` + `/api/auth/cli/status`) with live browser polling right inside `/setup` — no local CLI installation required.
@@ -10,22 +10,25 @@ Unlike Docker or VPS-based proxies, `freebuff2openai-cf` runs entirely at the Cl
 
 ## Key Features
 
-- **100% Serverless on Cloudflare Edge:** Pure TypeScript using Web Fetch, Web Crypto, and Web Streams (`TransformStream`) APIs.
-- **Interactive `/setup` Web Dashboard:**
+- **100% Serverless on Cloudflare Edge:** Pure TypeScript using Web Fetch, Web Crypto, and Web Streams (`ReadableStream`) APIs.
+- **Interactive `/setup` Web Dashboard & Security Hardening:**
   - **Option A — 1-Click Browser Login:** Opens `freebuff.com` login in a new tab, polls `/setup/auth/poll` every 2 seconds, verifies your `authToken`, and saves your account into Cloudflare KV (`FREEBUFF_KV`).
   - **Option B — Paste Auth Token(s):** Paste one or more `authToken` strings (comma or newline separated) to populate a multi-account pool.
-- **Smart Session & Waiting-Room Management:**
-  - Automatically manages `/api/v1/freebuff/session` lifecycle (`GET` / `POST` / `DELETE`), polls queued waiting-room sessions until active, and performs non-blocking ad/streak warm-up (`/api/v1/ads` & `/api/v1/freebuff/streak`).
-  - Prefers accounts that already hold an active session for the requested model, or selects idle accounts via round-robin to avoid unnecessary session teardown.
+  - **Hardened Admin Auth:** Uses stateless **HMAC-SHA256** admin session cookies (`HttpOnly; SameSite=Lax; Secure` on HTTPS, with `POST /setup/logout`), strict same-origin **CSRF** checks on mutating POST routes, strict `authHost` allowlisting (preventing SSRF), and DOM-safe `loginUrl` rendering (preventing XSS).
+- **Updated Session Admission & KV Write Optimization:**
+  - Uses Freebuff's current `POST /api/v1/freebuff/session/admission` endpoint (`x-freebuff-wallet-spend-limit: session`, `x-freebuff-client-version`, heartbeat `GET /api/v1/freebuff/session`), with automatic fallback to legacy `POST /api/v1/freebuff/session` when needed.
+  - Accurately evaluates session TTL (`remainingMs` elapsed time), throttles redundant KV writes on cache hits and single-account pools, and recovers transparently within the same account on session-ending upstream errors (`409` / `410` / `428`).
+  - Performs bounded non-blocking ad/streak warm-up (`/api/v1/ads` & `/api/v1/freebuff/streak`).
 - **Full Agent-Run Chain Lifecycle:**
-  - Supports **Direct Root Models** (`base2-free-*` + `context-pruner` child run) and **Gemini Child-Agent Models** (`file-picker`, `file-picker-max`, `thinker-with-files-gemini`).
-  - Uses Cloudflare's `ctx.waitUntil(...)` to finalize agent-run steps and `FINISH` actions asynchronously without delaying streaming responses.
+  - Supports **Direct Root Models** (`base2-free-*` + `context-pruner` child run) and **Gemini Child-Agent Models** (`file-picker`, `file-lister`, `file-picker-max`, `thinker-with-files-gemini` under `base2-free-deepseek-flash`).
+  - Uses Cloudflare's `ctx.waitUntil(...)` to finalize agent-run steps and `FINISH` actions asynchronously without delaying streaming responses, and closes upstream streams cleanly on cancellation.
 - **OpenAI API Compatibility:**
-  - `GET /v1/models` — Lists all supported Freebuff and Gemini models.
-  - `POST /v1/chat/completions` — Supports both streaming (`stream: true`) and unary (`stream: false`) responses, `reasoning_content`, and `tools` / `tool_calls`.
+  - `GET /v1/models` — Lists all supported active Freebuff and Gemini models (with optional `?live=true` entitlement annotation).
+  - `GET /v1/models/:model` — Looks up a single model by ID, legacy alias, or `custom-<slug>/` prefix.
+  - `POST /v1/chat/completions` — Supports streaming (`stream: true`) and unary (`stream: false`) responses, normalized `reasoning_content`, `tools` / `tool_calls`, and raw JSON upstream fallback.
 - **Cloudflare AI Gateway Native Collaboration:**
   - **Custom Provider Ready:** Supports `custom-<slug>/<model>` prefixes (`custom-freebuff/deepseek/deepseek-v4-flash`) and normalized `/compat/chat/completions` & `/v1/chat/completions` routing.
-  - **Built-in AI Gateway Auto-Fallback:** Optionally forwards requests to Cloudflare AI Gateway (`AI_GATEWAY_FALLBACK_URL`) when all Freebuff accounts are busy or rate-limited.
+  - **Built-in AI Gateway Auto-Fallback:** Optionally forwards requests to Cloudflare AI Gateway (`AI_GATEWAY_FALLBACK_URL`) when all Freebuff accounts are busy or rate-limited, protected by an `X-Freebuff-Proxy-Hop` loop guard.
   - **Outbound Observability:** Optionally routes upstream Codebuff calls through AI Gateway (`AI_GATEWAY_CODEBUFF_URL`) with automatic `cf-aig-metadata` telemetry headers.
 
 ---
@@ -34,22 +37,28 @@ Unlike Docker or VPS-based proxies, `freebuff2openai-cf` runs entirely at the Cl
 
 ```text
 freebuff2openai-cf/
+├── .github/workflows/ci.yml    # Automated typecheck, Vitest & Wrangler build CI
 ├── package.json
 ├── tsconfig.json
 ├── wrangler.toml
 ├── .dev.vars.example
-└── src/
-    ├── index.ts                # Worker entry point, CORS, AI Gateway fallback & route dispatcher
-    ├── types.ts                # TypeScript interfaces (Env, Pool, Sessions, OpenAI)
-    ├── kv.ts                   # Cloudflare KV multi-account pool & session-aware selector
-    ├── freebuff/
-    │   ├── auth.ts             # CLI device OAuth flow (/api/auth/cli/code & /status)
-    │   ├── models.ts           # Model registry, custom-provider prefix parser & validation payload
-    │   └── client.ts           # Session lifecycle, waiting room, ads, agent-runs & AI Gateway telemetry
-    ├── converters/
-    │   └── openai.ts           # Buffy system prompt, SSE TransformStream, & accumulator
-    └── ui/
-        └── setup.ts            # Interactive /setup Web Dashboard & admin endpoints
+├── src/
+│   ├── index.ts                # Worker entry point, CORS, AI Gateway fallback & route dispatcher
+│   ├── types.ts                # TypeScript interfaces (Env, Pool, Sessions, OpenAI)
+│   ├── kv.ts                   # Cloudflare KV multi-account pool, TTL freshness & write throttling
+│   ├── freebuff/
+│   │   ├── auth.ts             # CLI device OAuth flow (/api/auth/cli/code & /status) & SSRF allowlist
+│   │   ├── models.ts           # Active model registry, legacy aliases, custom-provider prefix parser
+│   │   └── client.ts           # Admission protocol, waiting room, ads, agent-runs & AI Gateway telemetry
+│   ├── converters/
+│   │   └── openai.ts           # Buffy system prompt, SSE ReadableStream & unary accumulator
+│   └── ui/
+│       └── setup.ts            # Hardened /setup Web Dashboard & admin endpoints
+└── tests/
+    ├── models.test.ts          # Model registry, alias resolution & agent validation tests
+    ├── kv.test.ts              # Session TTL regression, pool selection & KV write throttling tests
+    ├── openai-converter.test.ts# Normalization, reasoning, tool_calls & SSE cancellation tests
+    └── worker-and-setup.test.ts# End-to-end Worker API, admission fallback, recovery & /setup security tests
 ```
 
 ---
@@ -58,28 +67,27 @@ freebuff2openai-cf/
 
 ### 1. Direct Root Models (`parent_agent_id: null`)
 
-| Model ID | Freebuff Agent ID | Notes |
+| Model ID | Freebuff Agent ID | Legacy Aliases / Notes |
 | :--- | :--- | :--- |
-| `deepseek/deepseek-v4-flash` | `base2-free-deepseek-flash` | **Default** fast coding model |
-| `deepseek/deepseek-v4-pro` | `base2-free-deepseek` | Deep reasoning root model |
-| `moonshotai/kimi-k2.6` | `base2-free-kimi` | Kimi K2.6 root model |
-| `minimax/minimax-m2.7` | `base2-free` | MiniMax M2.7 root model |
-| `minimax/minimax-m3` | `base2-free-minimax-m3` | MiniMax M3 root model |
-| `openai/gpt-5.6-luna` | `base2-free-luna` | OpenAI GPT-5.6 Luna root model |
-| `z-ai/glm-5.2` | `base2-free-glm` | Z.ai GLM 5.2 root model |
-| `mimo/mimo-v2.5` | `base2-free-mimo` | Always-available unlimited model |
-| `mimo/mimo-v2.5-pro` | `base2-free-mimo-pro` | MiMo V2.5 Pro root model |
-| `anthropic/claude-fable-5` | `base2-free-fable` | Anthropic Claude Fable 5 |
+| `deepseek/deepseek-v4-flash` | `base2-free-deepseek-flash` | **Default** DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash`) |
+| `openai/gpt-6-luna` | `base2-free-luna-6` | High-reasoning root model (`openai/gpt-5.6-luna`) |
+| `openai/gpt-6.1-terra` | `base2-free-gpt-6-1-terra` | OpenAI GPT-6.1 Terra full-access root model |
+| `upstage/solar-mini4` | `base2-free-solar-mini4` | Fast unmetered Upstage Solar Mini 4 |
+| `upstage/solar-pro4` | `base2-free-solar-pro4` | Unmetered Upstage Solar Pro 4 |
+| `meta/muse-spark-1.3-contributor` | `base2-free-muse-spark-1-3` | Meta Muse Spark 1.3 (`meta/muse-spark-1.2-contributor`) |
+| `mimo/mimo-v2.5` | `base2-free-mimo` | Always-available unlimited fallback model |
+| `anthropic/claude-fable-5.1` | `base2-free-fable` | Claude Fable 5.1 trial root (`anthropic/claude-fable-5`) |
 
 ### 2. Gemini Child-Agent Free Models
 
-| Model ID | Child Agent ID | Session Model ID | Parent Agent ID |
-| :--- | :--- | :--- | :--- |
-| `google/gemini-2.5-flash-lite` | `file-picker` | `deepseek/deepseek-v4-flash` | `base2-free-deepseek-flash` |
-| `google/gemini-3.1-flash-lite-preview` | `file-picker-max` | `deepseek/deepseek-v4-flash` | `base2-free-deepseek-flash` |
-| `google/gemini-3.1-pro-preview` | `thinker-with-files-gemini` | `moonshotai/kimi-k2.6` | `base2-free-kimi` |
+All Gemini helper child agents run under the active `base2-free-deepseek-flash` root (`session_model_id: "deepseek/deepseek-v4-flash"`):
 
-*(Additional upstream Freebuff models such as `openai/gpt-6-luna`, `openai/gpt-6.1-sol`, `google/gemini-4-argon`, `google/gemini-3.8-flash`, `z-ai/glm-5.3-flash`, and `anthropic/claude-fable-5.1` are also registered).*
+| Model ID | Child Agent ID | Legacy Aliases / Notes |
+| :--- | :--- | :--- |
+| `google/gemini-3.5-flash-lite` | `file-picker-max` | Gemini 3.5 Flash Lite helper subagent |
+| `google/gemini-3.1-flash-lite` | `file-lister` | Gemini 3.1 Flash Lite (`google/gemini-3.1-flash-lite-preview`) |
+| `google/gemini-2.5-flash-lite` | `file-picker` | Gemini 2.5 Flash Lite helper subagent |
+| `google/gemini-3.1-pro-preview` | `thinker-with-files-gemini` | Gemini 3.1 Pro Preview thinker subagent |
 
 ---
 
@@ -107,9 +115,12 @@ npm install
    npx wrangler secret put ADMIN_PASSWORD
    ```
 
-### Step 3: Deploy to Cloudflare Workers
+### Step 3: Verify & Deploy to Cloudflare Workers
 
 ```bash
+npm run typecheck
+npm test
+npm run build
 npm run deploy
 ```
 
@@ -126,7 +137,7 @@ npm run deploy
 
 - **Base URL:** `https://freebuff2openai-cf.<your-subdomain>.workers.dev/v1`
 - **API Key:** Your `API_KEY` secret value
-- **Model ID:** `deepseek/deepseek-v4-flash`, `google/gemini-3.1-pro-preview`, `openai/gpt-5.6-luna`, etc.
+- **Model ID:** `deepseek/deepseek-v4-flash`, `openai/gpt-6-luna`, `google/gemini-3.1-pro-preview`, etc.
 
 ### Quick Test via `curl`
 
@@ -143,6 +154,13 @@ curl https://freebuff2openai-cf.<your-subdomain>.workers.dev/v1/chat/completions
   }'
 ```
 
+Look up a single model:
+
+```bash
+curl https://freebuff2openai-cf.<your-subdomain>.workers.dev/v1/models/deepseek/deepseek-v4-flash \
+  -H "Authorization: Bearer YOUR_API_KEY"
+```
+
 ---
 
 ## Collaborating with Cloudflare AI Gateway
@@ -154,7 +172,7 @@ Both run on Cloudflare's edge network, but they solve **different layers** of th
 | Layer / Feature | `freebuff2openai-cf` (This Worker) | Cloudflare AI Gateway |
 | :--- | :--- | :--- |
 | **Primary Role** | **Protocol Adapter & Session Orchestrator** | **Observability, Caching & Multi-Provider Router** |
-| **What It Does** | Translates proprietary Freebuff/Codebuff internals (CLI OAuth, waiting-room polling, session locks, ad/streak warm-up, and `agent-runs` chains) into standard OpenAI `/v1/chat/completions`. | Sits in front of standard AI APIs to provide prompt/response logging, token analytics, response caching, rate limiting, and provider fallbacks. |
+| **What It Does** | Translates proprietary Freebuff/Codebuff internals (CLI OAuth, admission & waiting-room polling, session locks, ad/streak warm-up, and `agent-runs` chains) into standard OpenAI `/v1/chat/completions`. | Sits in front of standard AI APIs to provide prompt/response logging, token analytics, response caching, rate limiting, and provider fallbacks. |
 | **Can It Talk to Freebuff Directly?** | **Yes** (purpose-built for Freebuff/Codebuff). | **No** (does not understand Freebuff sessions or `agent-runs`). |
 | **State Management** | Multi-account token & session pool in `FREEBUFF_KV`. | Managed analytics, cache storage, and dynamic routing rules. |
 
@@ -212,11 +230,11 @@ If you connect your IDE/client directly to `freebuff2openai-cf`, you can configu
    npx wrangler secret put AI_GATEWAY_FALLBACK_API_KEY
    npx wrangler secret put CF_AIG_TOKEN
    ```
-   When triggered, responses include the header `X-Freebuff-Fallback: cloudflare-ai-gateway` and attach `cf-aig-metadata` with the fallback reason.
+   When triggered, responses include the header `X-Freebuff-Fallback: cloudflare-ai-gateway` and attach `cf-aig-metadata` with the fallback reason. Fallback requests include `X-Freebuff-Proxy-Hop: 1` and refuse recursive `custom-*` loops when `AI_GATEWAY_FALLBACK_MODEL` is unset.
 
 ---
 
-### Mode 3: Outbound Observability (`freebuff2openai-cf` $\rightarrow$ AI Gateway $\rightarrow$ Codebuff)
+### Mode 3: Outbound Observability (`freebuff2openai-cf` -> AI Gateway -> Codebuff)
 
 To log and inspect the raw upstream calls that `freebuff2openai-cf` makes to `https://www.codebuff.com/api/v1/chat/completions` inside your Cloudflare AI Gateway dashboard:
 
@@ -230,12 +248,13 @@ To log and inspect the raw upstream calls that `freebuff2openai-cf` makes to `ht
 
 ---
 
-## Local Development
+## Local Development & Testing
 
 ```bash
 cp .dev.vars.example .dev.vars
+npm run typecheck
+npm test
 npm run dev
 ```
 
 Then visit `http://localhost:8787/setup`.
-

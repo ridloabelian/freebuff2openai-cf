@@ -6,6 +6,7 @@ import {
 } from "../types";
 
 const CLI_USER_AGENT = "Bun/1.3.11";
+const AUTH_FETCH_TIMEOUT_MS = 15_000;
 
 /**
  * Generate a cryptographically random hex string of `byteLength` bytes.
@@ -45,6 +46,31 @@ export function getCodebuffBaseUrl(env: Env): string {
 }
 
 /**
+ * Strictly validate an auth host against configured Freebuff/Codebuff origins
+ * to prevent SSRF via untrusted query parameters.
+ */
+export function resolveAllowedAuthHost(
+  env: Env,
+  requestedHost?: string | null
+): string {
+  const freebuffHost = getAuthBaseUrl(env, "freebuff");
+  const codebuffHost = getAuthBaseUrl(env, "codebuff");
+  const trimmed = requestedHost?.trim().replace(/\/+$/, "");
+
+  if (!trimmed) {
+    return freebuffHost;
+  }
+  if (trimmed === freebuffHost) {
+    return freebuffHost;
+  }
+  if (trimmed === codebuffHost) {
+    return codebuffHost;
+  }
+
+  throw new Error(`Disallowed authHost: "${requestedHost}"`);
+}
+
+/**
  * Step 1 of Freebuff CLI OAuth Flow:
  * Requests a login URL and fingerprintHash from `/api/auth/cli/code`.
  */
@@ -64,6 +90,7 @@ export async function startCliLogin(
       "User-Agent": CLI_USER_AGENT,
     },
     body: JSON.stringify({ fingerprintId }),
+    signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -107,7 +134,7 @@ export async function pollCliLoginStatus(
     authHost?: string;
   }
 ): Promise<CliLoginPollResult> {
-  const baseHost = (params.authHost || getAuthBaseUrl(env)).replace(/\/+$/, "");
+  const baseHost = resolveAllowedAuthHost(env, params.authHost);
   const qs = new URLSearchParams({
     fingerprintId: params.fingerprintId,
     fingerprintHash: params.fingerprintHash,
@@ -121,6 +148,7 @@ export async function pollCliLoginStatus(
       Accept: "application/json",
       "User-Agent": CLI_USER_AGENT,
     },
+    signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
   });
 
   if (response.status === 401) {
@@ -188,6 +216,7 @@ export async function verifyTokenAndGetProfile(
         Accept: "*/*",
         "User-Agent": CLI_USER_AGENT,
       },
+      signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
     });
 
     if (response.status === 401 || response.status === 403) {
@@ -198,11 +227,27 @@ export async function verifyTokenAndGetProfile(
       };
     }
 
+    if (response.status === 404) {
+      return {
+        valid: true,
+        session: null,
+        rawSessionData: { status: "none" },
+      };
+    }
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      return {
+        valid: false,
+        error: `Upstream verification failed (HTTP ${response.status}): ${text.slice(0, 200)}`,
+      };
+    }
+
     let rawData: Record<string, unknown> = {};
     try {
       rawData = (await response.json()) as Record<string, unknown>;
     } catch {
-      // Non-JSON response is still considered valid if not 401/403
+      // Empty or non-JSON 2xx response
     }
 
     let session: FreebuffSessionState | null = null;

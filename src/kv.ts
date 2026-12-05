@@ -38,13 +38,39 @@ export function isSessionFresh(
       return false;
     }
   }
-  if (typeof session.remainingMs === "number" && session.remainingMs <= 10_000) {
-    const elapsed = Date.now() - (session.updatedAt || 0);
+  if (typeof session.remainingMs === "number") {
+    const elapsed = Math.max(0, Date.now() - (session.updatedAt || 0));
     if (session.remainingMs - elapsed <= 10_000) {
       return false;
     }
   }
   return true;
+}
+
+/**
+ * Decide whether a live session refresh needs to be persisted to KV.
+ * Avoids burning Cloudflare KV write quota on every cache-hit turn while
+ * still clearing errors, recording new instances/models, and refreshing TTL metadata.
+ */
+export function shouldPersistSessionRefresh(
+  prev: FreebuffSessionState | null | undefined,
+  next: FreebuffSessionState,
+  prevError: string | null | undefined
+): boolean {
+  if (prevError !== null && prevError !== undefined) {
+    return true;
+  }
+  if (!prev) {
+    return true;
+  }
+  if (
+    prev.instanceId !== next.instanceId ||
+    prev.model !== next.model ||
+    prev.status !== next.status
+  ) {
+    return true;
+  }
+  return next.updatedAt - (prev.updatedAt || 0) >= 60_000;
 }
 
 /**
@@ -255,13 +281,23 @@ export async function selectAccountForModel(
   // Tier 3: First available in round-robin
   const chosen = matchingSessionAcct || idleAcct || ordered[0];
 
-  // Advance round-robin pointer and record last_used_at asynchronously
+  // Advance round-robin pointer and record last_used_at only when needed to reduce KV writes
   const chosenOriginalIdx = state.accounts.findIndex((a) => a.id === chosen.id);
-  state.rr_index = chosenOriginalIdx >= 0 ? (chosenOriginalIdx + 1) % total : 0;
-  if (chosenOriginalIdx >= 0) {
-    state.accounts[chosenOriginalIdx].last_used_at = new Date().toISOString();
+  const nextRrIndex =
+    chosenOriginalIdx >= 0 ? (chosenOriginalIdx + 1) % total : 0;
+  const lastUsedMs = chosen.last_used_at
+    ? Date.parse(chosen.last_used_at)
+    : Number.NaN;
+  const isLastUsedStale =
+    Number.isNaN(lastUsedMs) || Date.now() - lastUsedMs >= 300_000;
+
+  if (total > 1 || isLastUsedStale) {
+    state.rr_index = nextRrIndex;
+    if (chosenOriginalIdx >= 0) {
+      state.accounts[chosenOriginalIdx].last_used_at = new Date().toISOString();
+    }
+    await savePoolState(env, state).catch(() => {});
   }
-  await savePoolState(env, state).catch(() => {});
 
   return chosen;
 }

@@ -6,7 +6,11 @@ import {
   FreebuffSessionState,
   OpenAIChatMessage,
 } from "../types";
-import { isSessionFresh, updateAccountState } from "../kv";
+import {
+  isSessionFresh,
+  shouldPersistSessionRefresh,
+  updateAccountState,
+} from "../kv";
 import { getCodebuffBaseUrl } from "./auth";
 import {
   buildAgentValidationPayload,
@@ -14,13 +18,19 @@ import {
 } from "./models";
 
 export const CODEBUFF_JSON_USER_AGENT = "Bun/1.3.11";
-export const FREEBUFF_CLI_USER_AGENT = "Freebuff-CLI/0.0.105";
+export const FREEBUFF_CLI_VERSION = "0.2.38";
+export const FREEBUFF_CLI_USER_AGENT = `Freebuff-CLI/${FREEBUFF_CLI_VERSION}`;
 export const CHAT_COMPLETIONS_USER_AGENT =
   "ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser";
 export const HAR_BROWSER_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
 const AD_PROVIDERS = ["zeroclick", "codebuff"] as const;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 20_000;
+const AD_WARMUP_TIMEOUT_MS = 3_000;
+const PRESERVED_ERROR_STATUSES = new Set([
+  400, 401, 403, 409, 410, 428, 429, 503,
+]);
 
 export class CodebuffUpstreamError extends Error {
   status: number;
@@ -45,6 +55,60 @@ function getZeroclickBaseUrl(env: Env): string {
   );
 }
 
+function parseUpstreamErrorBody(rawText: string): {
+  error?: string;
+  status?: string;
+  message?: string;
+} {
+  if (!rawText) return {};
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    return {
+      error: typeof parsed.error === "string" ? parsed.error : undefined,
+      status: typeof parsed.status === "string" ? parsed.status : undefined,
+      message: typeof parsed.message === "string" ? parsed.message : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Determine whether an upstream chat completion error means the Freebuff
+ * session itself is expired/invalidated and needs to be re-acquired.
+ */
+export function isSessionEndingUpstreamError(
+  status: number,
+  bodyText: string
+): boolean {
+  const parsed = parseUpstreamErrorBody(bodyText);
+  const code = parsed.error || parsed.status || "";
+  const combined = `${code} ${bodyText}`.toLowerCase();
+
+  if (status === 428) {
+    return true;
+  }
+  if (status === 410) {
+    if (combined.includes("model_unavailable")) {
+      return false;
+    }
+    return combined.includes("session_expired") || code === "";
+  }
+  if (status === 409) {
+    if (combined.includes("session_limit_reached")) {
+      return false;
+    }
+    return (
+      combined.includes("session_model_mismatch") ||
+      combined.includes("session_superseded") ||
+      (!combined.includes("model_unavailable") &&
+        !combined.includes("premium_slot_taken") &&
+        !combined.includes("purchase_"))
+    );
+  }
+  return false;
+}
+
 /**
  * Helper for JSON requests to `https://www.codebuff.com`.
  */
@@ -57,6 +121,7 @@ async function codebuffJson<T = Record<string, unknown>>(
     body?: unknown;
     extraHeaders?: Record<string, string>;
     userAgent?: string;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const baseUrl = getCodebuffBaseUrl(env);
@@ -80,33 +145,25 @@ async function codebuffJson<T = Record<string, unknown>>(
     headers,
     body:
       options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: AbortSignal.timeout(
+      options.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS
+    ),
   });
 
   if (!response.ok) {
     const rawText = await response.text().catch(() => "");
-    if (response.status === 409) {
-      try {
-        const data = JSON.parse(rawText) as {
-          error?: string;
-          message?: string;
-        };
-        if (data.error === "session_model_mismatch") {
-          throw new CodebuffUpstreamError(
-            `Codebuff 409 session_model_mismatch: ${data.message || rawText.slice(0, 300)}`,
-            409,
-            "session_model_mismatch"
-          );
-        }
-      } catch (e) {
-        if (e instanceof CodebuffUpstreamError) throw e;
-      }
-    }
+    const parsed = parseUpstreamErrorBody(rawText);
+    const machineCode =
+      parsed.error || parsed.status || `codebuff_${response.status}`;
+    const mappedStatus = PRESERVED_ERROR_STATUSES.has(response.status)
+      ? response.status
+      : 502;
+    const detail = parsed.message || rawText.slice(0, 400);
+
     throw new CodebuffUpstreamError(
-      `Codebuff ${method} ${path} failed (HTTP ${response.status}): ${rawText.slice(0, 400)}`,
-      response.status === 401 || response.status === 403
-        ? response.status
-        : 502,
-      `codebuff_${response.status}`
+      `Codebuff ${method} ${path} failed (HTTP ${response.status}): ${detail}`,
+      mappedStatus,
+      machineCode
     );
   }
 
@@ -127,19 +184,64 @@ async function codebuffJson<T = Record<string, unknown>>(
 export async function getUpstreamSession(
   env: Env,
   authToken: string,
-  instanceId?: string
+  instanceId?: string,
+  options: {
+    heartbeat?: boolean;
+    includeUnusedRateLimits?: boolean;
+  } = {}
 ): Promise<Record<string, unknown>> {
-  const extraHeaders: Record<string, string> = {};
+  const baseUrl = getCodebuffBaseUrl(env);
+  const url = `${baseUrl}/api/v1/freebuff/session`;
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${authToken}`,
+    Accept: "*/*",
+    "User-Agent": CODEBUFF_JSON_USER_AGENT,
+    "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
+  };
+
   if (instanceId) {
-    extraHeaders["x-freebuff-instance-id"] = instanceId;
+    headers["x-freebuff-instance-id"] = instanceId;
+    if (options.heartbeat !== false) {
+      headers["x-freebuff-heartbeat"] = "1";
+    }
   }
-  return codebuffJson<Record<string, unknown>>(
-    env,
-    authToken,
-    "GET",
-    "/api/v1/freebuff/session",
-    { extraHeaders }
-  );
+  if (options.includeUnusedRateLimits) {
+    headers["x-freebuff-include-unused-rate-limits"] = "1";
+  }
+
+  const response = await fetch(url, {
+    method: "GET",
+    headers,
+    signal: AbortSignal.timeout(DEFAULT_UPSTREAM_TIMEOUT_MS),
+  });
+
+  if (response.status === 404) {
+    return { status: "none" };
+  }
+
+  if (!response.ok) {
+    const rawText = await response.text().catch(() => "");
+    const parsed = parseUpstreamErrorBody(rawText);
+    const machineCode =
+      parsed.error || parsed.status || `codebuff_${response.status}`;
+    const mappedStatus = PRESERVED_ERROR_STATUSES.has(response.status)
+      ? response.status
+      : 502;
+    throw new CodebuffUpstreamError(
+      `Codebuff GET /api/v1/freebuff/session failed (HTTP ${response.status}): ${(parsed.message || rawText).slice(0, 400)}`,
+      mappedStatus,
+      machineCode
+    );
+  }
+
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -149,7 +251,11 @@ export async function deleteUpstreamSession(
   env: Env,
   authToken: string
 ): Promise<void> {
-  await codebuffJson(env, authToken, "DELETE", "/api/v1/freebuff/session");
+  await codebuffJson(env, authToken, "DELETE", "/api/v1/freebuff/session", {
+    extraHeaders: {
+      "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
+    },
+  });
 }
 
 /**
@@ -159,7 +265,9 @@ export async function fetchAccountEntitledModels(
   env: Env,
   authToken: string
 ): Promise<Set<string>> {
-  const data = await getUpstreamSession(env, authToken);
+  const data = await getUpstreamSession(env, authToken, undefined, {
+    includeUnusedRateLimits: true,
+  });
   const rateLimits = data.rateLimitsByModel as
     | Record<string, unknown>
     | undefined;
@@ -238,6 +346,7 @@ export async function triggerAdAndStreakWarmup(
       }>(env, authToken, "POST", "/api/v1/ads", {
         body,
         userAgent: FREEBUFF_CLI_USER_AGENT,
+        timeoutMs: AD_WARMUP_TIMEOUT_MS,
       });
 
       const ad = Array.isArray(adsData.ads) ? adsData.ads[0] : undefined;
@@ -250,7 +359,8 @@ export async function triggerAdAndStreakWarmup(
           env,
           authToken,
           "GET",
-          "/api/v1/freebuff/streak"
+          "/api/v1/freebuff/streak",
+          { timeoutMs: AD_WARMUP_TIMEOUT_MS }
         ).catch(() => {});
       }
 
@@ -267,6 +377,7 @@ export async function triggerAdAndStreakWarmup(
             "User-Agent": CODEBUFF_JSON_USER_AGENT,
           },
           body: JSON.stringify({ ids: impressionIds }),
+          signal: AbortSignal.timeout(AD_WARMUP_TIMEOUT_MS),
         }).catch(() => {});
       }
 
@@ -274,6 +385,7 @@ export async function triggerAdAndStreakWarmup(
         await codebuffJson(env, authToken, "POST", "/api/v1/ads/impression", {
           body: { impUrl: ad.impUrl, mode: "LITE" },
           userAgent: FREEBUFF_CLI_USER_AGENT,
+          timeoutMs: AD_WARMUP_TIMEOUT_MS,
         }).catch(() => {});
       }
 
@@ -317,25 +429,152 @@ function parseActiveSession(
 }
 
 /**
- * Create a new Freebuff session (`POST /api/v1/freebuff/session`) and poll
- * if placed into the waiting room (`status === "queued"`).
+ * Send a Freebuff session admission `POST` request and map structured HTTP errors.
+ */
+async function postSessionAdmissionRequest(
+  env: Env,
+  authToken: string,
+  path: string,
+  sessionModelId: string,
+  includeWalletHeader: boolean
+): Promise<{ unsupported: boolean; data: Record<string, unknown> }> {
+  const baseUrl = getCodebuffBaseUrl(env);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${authToken}`,
+    Accept: "*/*",
+    "User-Agent": CODEBUFF_JSON_USER_AGENT,
+    "x-freebuff-model": sessionModelId,
+    "x-freebuff-client-version": FREEBUFF_CLI_VERSION,
+  };
+  if (includeWalletHeader) {
+    headers["x-freebuff-wallet-spend-limit"] = "session";
+  }
+
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers,
+    signal: AbortSignal.timeout(DEFAULT_UPSTREAM_TIMEOUT_MS),
+  });
+
+  if (
+    includeWalletHeader &&
+    (response.status === 404 || response.status === 405)
+  ) {
+    return { unsupported: true, data: {} };
+  }
+
+  const rawText = await response.text().catch(() => "");
+  let body: Record<string, unknown> = {};
+  if (rawText) {
+    try {
+      body = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+  }
+
+  if (response.ok) {
+    return { unsupported: false, data: body };
+  }
+
+  const statusTag = typeof body.status === "string" ? body.status : "";
+  const errorTag = typeof body.error === "string" ? body.error : "";
+  const messageText =
+    typeof body.message === "string"
+      ? body.message
+      : rawText.slice(0, 300) || `HTTP ${response.status}`;
+
+  if (response.status === 409) {
+    if (statusTag === "model_locked") {
+      throw new CodebuffUpstreamError(
+        `Freebuff session model locked: ${messageText}`,
+        409,
+        "model_locked"
+      );
+    }
+    if (statusTag === "model_unavailable") {
+      throw new CodebuffUpstreamError(
+        `Freebuff model unavailable: ${messageText}`,
+        410,
+        "model_unavailable"
+      );
+    }
+    if (
+      statusTag === "premium_slot_taken" ||
+      statusTag.startsWith("purchase_")
+    ) {
+      throw new CodebuffUpstreamError(
+        `Freebuff session slot conflict (${statusTag}): ${messageText}`,
+        409,
+        statusTag
+      );
+    }
+  }
+
+  if (response.status === 429) {
+    const code =
+      statusTag === "rate_limited" ||
+      statusTag === "spend_limited" ||
+      statusTag === "ip_capped"
+        ? statusTag
+        : errorTag || "rate_limited";
+    throw new CodebuffUpstreamError(
+      `Freebuff session rate limited (${code}): ${messageText}`,
+      429,
+      code
+    );
+  }
+
+  if (response.status === 403) {
+    const code =
+      statusTag === "country_blocked" || statusTag === "banned"
+        ? statusTag
+        : errorTag || "forbidden";
+    throw new CodebuffUpstreamError(
+      `Freebuff session forbidden (${code}): ${messageText}`,
+      403,
+      code
+    );
+  }
+
+  const mappedStatus = PRESERVED_ERROR_STATUSES.has(response.status)
+    ? response.status
+    : 502;
+  throw new CodebuffUpstreamError(
+    `Codebuff POST ${path} failed (HTTP ${response.status}): ${messageText}`,
+    mappedStatus,
+    errorTag || statusTag || `codebuff_${response.status}`
+  );
+}
+
+/**
+ * Create a new Freebuff session (`POST /api/v1/freebuff/session/admission` with
+ * fallback to `/api/v1/freebuff/session`) and poll if placed into the waiting room.
  */
 async function createAndPollSession(
   env: Env,
   authToken: string,
   sessionModelId: string
 ): Promise<FreebuffSessionState> {
-  let data = await codebuffJson<Record<string, unknown>>(
+  const admissionResult = await postSessionAdmissionRequest(
     env,
     authToken,
-    "POST",
-    "/api/v1/freebuff/session",
-    {
-      extraHeaders: {
-        "x-freebuff-model": sessionModelId,
-      },
-    }
+    "/api/v1/freebuff/session/admission",
+    sessionModelId,
+    true
   );
+
+  let data = admissionResult.data;
+  if (admissionResult.unsupported) {
+    const legacyResult = await postSessionAdmissionRequest(
+      env,
+      authToken,
+      "/api/v1/freebuff/session",
+      sessionModelId,
+      false
+    );
+    data = legacyResult.data;
+  }
 
   if (data.status === "queued") {
     const instanceId =
@@ -358,14 +597,17 @@ async function createAndPollSession(
           "waiting_room_timeout"
         );
       }
-      if (attempts > 0) {
-        const estMs =
-          typeof data.estimatedWaitMs === "number"
-            ? data.estimatedWaitMs
-            : 2000;
-        const delayMs = Math.min(Math.max(estMs / 2, 1200), 2500);
-        await sleep(delayMs);
+      const estMs =
+        typeof data.estimatedWaitMs === "number" ? data.estimatedWaitMs : 2000;
+      const delayMs =
+        attempts === 0
+          ? Math.min(Math.max(estMs / 2, 800), 2000)
+          : Math.min(Math.max(estMs / 2, 1200), 2500);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        continue;
       }
+      await sleep(Math.min(delayMs, remaining));
       data = await getUpstreamSession(env, authToken, instanceId);
       attempts++;
     }
@@ -408,10 +650,18 @@ export async function ensureActiveSession(
           sessionModelId,
           account.session.instanceId
         );
-        await updateAccountState(env, account.id, {
-          session: refreshed,
-          last_error: null,
-        });
+        if (
+          shouldPersistSessionRefresh(
+            account.session,
+            refreshed,
+            account.last_error
+          )
+        ) {
+          await updateAccountState(env, account.id, {
+            session: refreshed,
+            last_error: null,
+          });
+        }
         return refreshed;
       }
     } catch {
@@ -431,10 +681,18 @@ export async function ensureActiveSession(
         currentData.instanceId
       ) {
         const reused = parseActiveSession(currentData, sessionModelId);
-        await updateAccountState(env, account.id, {
-          session: reused,
-          last_error: null,
-        });
+        if (
+          shouldPersistSessionRefresh(
+            account.session,
+            reused,
+            account.last_error
+          )
+        ) {
+          await updateAccountState(env, account.id, {
+            session: reused,
+            last_error: null,
+          });
+        }
         return reused;
       }
       // Active session is locked to a different model -> delete it first
@@ -451,13 +709,14 @@ export async function ensureActiveSession(
     includeStreak: true,
   });
 
-  // 4. Create new session for `sessionModelId` (with retry on model_locked)
+  // 4. Create new session for `sessionModelId` (retry once ONLY on `model_locked`)
   let session: FreebuffSessionState;
   try {
     session = await createAndPollSession(env, authToken, sessionModelId);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("model_locked") || msg.includes("409")) {
+    const isModelLocked =
+      err instanceof CodebuffUpstreamError && err.code === "model_locked";
+    if (isModelLocked) {
       await deleteUpstreamSession(env, authToken).catch(() => {});
       session = await createAndPollSession(env, authToken, sessionModelId);
     } else {
@@ -586,7 +845,7 @@ export async function startFreebuffRunChain(
   authToken: string,
   model: FreebuffModelDef
 ): Promise<FreebuffRunChain> {
-  // Child model path (e.g. Gemini 2.5 Flash Lite, 3.1 Flash Lite Preview, 3.1 Pro Preview)
+  // Child model path (e.g. Gemini 3.5 Flash Lite, 3.1 Flash Lite, 2.5 Flash Lite, 3.1 Pro Preview)
   if (model.parent_agent_id) {
     const startedAt = new Date().toISOString();
     const parentRunId = await startSingleAgentRun(
@@ -701,7 +960,9 @@ export async function sendUpstreamChatCompletions(
 ): Promise<Response> {
   const gatewayUrl = env.AI_GATEWAY_CODEBUFF_URL?.trim().replace(/\/+$/, "");
   const baseUrl = gatewayUrl || getCodebuffBaseUrl(env);
-  const url = `${baseUrl}/api/v1/chat/completions`;
+  const url = baseUrl.endsWith("/api/v1/chat/completions")
+    ? baseUrl
+    : `${baseUrl}/api/v1/chat/completions`;
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${authToken}`,
