@@ -460,7 +460,7 @@ describe("Worker API routes, upstream protocol & /setup security", () => {
     expect(gwRes.headers.get("X-Freebuff-Fallback")).toBe(
       "cloudflare-ai-gateway"
     );
-    const gwHeaders = new Headers(fallbackFetchSpy.mock.calls[0][1]?.headers);
+    const gwHeaders = new Headers(fallbackFetchSpy.mock.calls.at(-1)?.[1]?.headers);
     expect(gwHeaders.get("X-Freebuff-Proxy-Hop")).toBe("1");
   });
 
